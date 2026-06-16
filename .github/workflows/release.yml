@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      # The bundled yt-dlp/ffmpeg are too large to commit (ffmpeg > 100MB),
+      # so download them into src-tauri/binaries before building.
+      - name: Download bundled binaries (yt-dlp + ffmpeg)
+        shell: pwsh
+        run: |
+          $dir = "src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "$dir/yt-dlp-x86_64-pc-windows-msvc.exe"
+          $tmp = "$env:RUNNER_TEMP/ffmpeg"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip" -OutFile "$tmp/ffmpeg.zip"
+          Expand-Archive -Path "$tmp/ffmpeg.zip" -DestinationPath $tmp -Force
+          $ff = Get-ChildItem -Path $tmp -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          Copy-Item $ff.FullName "$dir/ffmpeg-x86_64-pc-windows-msvc.exe" -Force
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Build and publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "YT Downloader ${{ github.ref_name }}"
+          releaseBody: "새 버전이 출시되었습니다. 앱에서 자동으로 업데이트할 수 있습니다."
+          releaseDraft: false
+          prerelease: false
