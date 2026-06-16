@@ -18,6 +18,7 @@ type Strings = {
   preparing: string;
   eta: (e: string) => string;
   recording: string;
+  broadcastAt: string;
   done: string;
   stopped: string;
   openFolder: string;
@@ -79,6 +80,7 @@ const STRINGS: Record<Lang, Strings> = {
     preparing: "다운로드 준비 중…",
     eta: (e) => `남은 ${e}`,
     recording: "녹화 중",
+    broadcastAt: "방송",
     done: "완료",
     stopped: "녹화 중지됨 (저장됨)",
     openFolder: "폴더 열기",
@@ -138,6 +140,7 @@ const STRINGS: Record<Lang, Strings> = {
     preparing: "Preparing…",
     eta: (e) => `ETA ${e}`,
     recording: "Recording",
+    broadcastAt: "Live",
     done: "Done",
     stopped: "Recording stopped (saved)",
     openFolder: "Open folder",
@@ -245,6 +248,7 @@ type DownloadItem = {
   thumbnail: string;
   duration: string;
   liveStatus: string;
+  liveStart?: number;
   status: ItemStatus;
   stopped: boolean;
   percent: number;
@@ -255,6 +259,10 @@ type DownloadItem = {
   file?: string;
   size?: string;
   error?: string;
+  startedAt?: number;
+  fromStart?: boolean;
+  fragIndex?: number;
+  fragCount0?: number;
   outDir: string;
 };
 
@@ -272,6 +280,7 @@ type VideoInfo = {
   thumbnail: string;
   duration: string;
   live_status: string;
+  live_start: number;
 };
 type ProgressEvt = {
   id: string;
@@ -280,6 +289,8 @@ type ProgressEvt = {
   total: string;
   speed: string;
   eta: string;
+  frag_index: number;
+  frag_count: number;
 };
 type DoneEvt = { id: string; file?: string; size?: string; stopped: boolean };
 type ErrorEvt = { id: string; message: string };
@@ -301,6 +312,14 @@ function extractVideoId(url: string): string | null {
 
 function thumbFor(id: string | null): string {
   return id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : "";
+}
+
+function fmtElapsed(totalSeconds: number): string {
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
 // Use the saved choice if any, otherwise follow the system/OS language.
@@ -334,6 +353,7 @@ function App() {
     progress: number;
   } | null>(null);
   const updateRef = useRef<Update | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
   const t = STRINGS[lang];
 
@@ -420,14 +440,24 @@ function App() {
 
     listen<ProgressEvt>("progress", (e) => {
       const p = e.payload;
-      patchItem(p.id, {
-        status: "downloading",
-        percent: p.percent,
-        downloaded: p.downloaded,
-        total: p.total,
-        speed: p.speed,
-        eta: p.eta,
-      });
+      setItems((prev) =>
+        prev.map((it) => {
+          if (it.id !== p.id) return it;
+          const next: DownloadItem = {
+            ...it,
+            status: "downloading",
+            percent: p.percent,
+            downloaded: p.downloaded,
+            total: p.total,
+            speed: p.speed,
+            eta: p.eta,
+            fragIndex: p.frag_index,
+          };
+          // Capture the initial fragment count once (the live backlog size).
+          if (!next.fragCount0 && p.frag_count > 0) next.fragCount0 = p.frag_count;
+          return next;
+        })
+      );
     }).then((u) => unlistens.push(u));
 
     listen<DoneEvt>("done", (e) => {
@@ -446,6 +476,14 @@ function App() {
 
     return () => unlistens.forEach((u) => u());
   }, []);
+
+  // Tick every second while something is downloading, to drive the live timer.
+  const hasActiveDownload = items.some((it) => it.status === "downloading");
+  useEffect(() => {
+    if (!hasActiveDownload) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [hasActiveDownload]);
 
   function chooseOutDir(dir: string) {
     setOutDir(dir);
@@ -470,6 +508,7 @@ function App() {
     live: boolean,
     fromStart: boolean
   ) {
+    patchItem(item.id, { startedAt: Date.now(), fromStart });
     invoke("download", {
       id: item.id,
       url: item.url,
@@ -521,6 +560,7 @@ function App() {
         duration: info.duration,
         thumbnail: info.thumbnail || thumbFor(vid),
         liveStatus: info.live_status,
+        liveStart: info.live_start > 0 ? info.live_start : undefined,
       });
     } catch {
       /* keep going even if info lookup fails */
@@ -688,6 +728,23 @@ function App() {
         <div className="queue">
           {items.map((item) => {
             const isLive = item.liveStatus === "is_live";
+            const recSecs = item.startedAt
+              ? Math.max(0, Math.floor((now - item.startedAt) / 1000))
+              : 0;
+            const livePos =
+              isLive && item.liveStart
+                ? Math.max(0, Math.floor(now / 1000 - item.liveStart))
+                : 0;
+            // Reliable live status: elapsed recording time + broadcast length,
+            // plus downloaded size/speed when yt-dlp happens to report them.
+            let metaText = `🔴 ${t.recording}`;
+            if (isLive) {
+              if (item.startedAt) metaText += ` ${fmtElapsed(recSecs)}`;
+              if (item.liveStart)
+                metaText += ` · ${t.broadcastAt} ${fmtElapsed(livePos)}`;
+              if (item.downloaded) metaText += ` · ${item.downloaded}`;
+              if (item.speed) metaText += ` · ${item.speed}`;
+            }
             return (
               <div className="dl-card" key={item.id}>
                 <div className="thumb-wrap">
@@ -731,9 +788,7 @@ function App() {
                       )}
                       <div className="dl-meta">
                         {isLive
-                          ? `🔴 ${t.recording}${
-                              item.downloaded ? ` · ${item.downloaded}` : ""
-                            }${item.speed ? ` · ${item.speed}` : ""}`
+                          ? metaText
                           : item.speed || item.percent > 0
                           ? `${item.percent.toFixed(0)}%${
                               item.total

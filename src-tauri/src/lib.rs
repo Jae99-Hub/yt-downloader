@@ -20,6 +20,7 @@ struct VideoInfo {
     thumbnail: String,
     duration: String,
     live_status: String,
+    live_start: i64,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -30,6 +31,8 @@ struct Progress {
     total: String,
     speed: String,
     eta: String,
+    frag_index: i64,
+    frag_count: i64,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -115,7 +118,16 @@ fn cancel_download(app: AppHandle, id: String) -> Result<(), String> {
     reg.cancelled.lock().unwrap().insert(id.clone());
     let child = reg.children.lock().unwrap().remove(&id);
     if let Some(child) = child {
-        child.kill().map_err(|e| e.to_string())?;
+        // Kill the whole process tree (yt-dlp + any ffmpeg child) so the
+        // recording actually stops, not just the parent.
+        #[cfg(target_os = "windows")]
+        {
+            let pid = child.pid();
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .spawn();
+        }
+        let _ = child.kill();
     }
     Ok(())
 }
@@ -136,7 +148,7 @@ async fn fetch_info(app: AppHandle, id: String, url: String) -> Result<VideoInfo
             "--no-warnings",
             "--simulate",
             "--print-to-file",
-            "%(title)s\t%(thumbnail)s\t%(duration_string)s\t%(live_status)s",
+            "%(title)s\t%(thumbnail)s\t%(duration_string)s\t%(live_status)s\t%(release_timestamp)s\t%(timestamp)s",
             info_path.as_str(),
             url.as_str(),
         ])
@@ -159,12 +171,21 @@ async fn fetch_info(app: AppHandle, id: String, url: String) -> Result<VideoInfo
         return Err(msg);
     }
 
-    let mut parts = line.splitn(4, '\t');
+    let mut parts = line.splitn(6, '\t');
+    let title = parts.next().unwrap_or("").to_string();
+    let thumbnail = parts.next().unwrap_or("").to_string();
+    let duration = parts.next().unwrap_or("").to_string();
+    let live_status = parts.next().unwrap_or("").to_string();
+    let release_ts = parts.next().unwrap_or("");
+    let timestamp = parts.next().unwrap_or("");
+    let parse_ts = |s: &str| s.trim().parse::<i64>().ok();
+    let live_start = parse_ts(release_ts).or_else(|| parse_ts(timestamp)).unwrap_or(0);
     Ok(VideoInfo {
-        title: parts.next().unwrap_or("").to_string(),
-        thumbnail: parts.next().unwrap_or("").to_string(),
-        duration: parts.next().unwrap_or("").to_string(),
-        live_status: parts.next().unwrap_or("").to_string(),
+        title,
+        thumbnail,
+        duration,
+        live_status,
+        live_start,
     })
 }
 
@@ -200,11 +221,15 @@ async fn download(
         "after_move:filepath".into(),
         path_file_str,
         "--progress-template".into(),
-        "[PROG]\t%(progress._percent_str)s\t%(progress._downloaded_bytes_str)s\t%(progress._total_bytes_str)s\t%(progress._total_bytes_estimate_str)s\t%(progress._speed_str)s\t%(progress._eta_str)s".into(),
+        "[PROG]\t%(progress._percent_str)s\t%(progress._downloaded_bytes_str)s\t%(progress._total_bytes_str)s\t%(progress._total_bytes_estimate_str)s\t%(progress._speed_str)s\t%(progress._eta_str)s\t%(progress.fragment_index)s\t%(progress.fragment_count)s".into(),
     ];
 
     if live {
-        // Record straight into a playable, interruption-safe MPEG-TS file.
+        // Record as a SINGLE combined stream written straight to an MPEG-TS file.
+        // YouTube live offers combined HLS formats (e.g. itag 96) that ffmpeg writes
+        // to one continuously-growing file — no separate streams to merge, so the
+        // file never flickers and a stopped recording stays playable. Prefer those;
+        // fall back to separate streams only if no combined format exists.
         args.push("--hls-use-mpegts".into());
         args.push("--no-part".into());
         if from_start {
@@ -216,9 +241,15 @@ async fn download(
                 "--audio-format".into(),
                 "mp3".into(),
             ]),
-            "1080" => args.extend(["-f".into(), "b[height<=1080]/b".into()]),
-            "720" => args.extend(["-f".into(), "b[height<=720]/b".into()]),
-            _ => args.extend(["-f".into(), "b/best".into()]),
+            "1080" => args.extend([
+                "-f".into(),
+                "b[height<=1080]/bv*[height<=1080]+ba/best".into(),
+            ]),
+            "720" => args.extend([
+                "-f".into(),
+                "b[height<=720]/bv*[height<=720]+ba/best".into(),
+            ]),
+            _ => args.extend(["-f".into(), "b/bv*+ba/best".into()]),
         }
     } else {
         match format.as_str() {
@@ -255,6 +286,9 @@ async fn download(
     let (mut rx, child) = app
         .shell()
         .command(yt_dlp_path()?)
+        // Unbuffered output so progress lines flush immediately through the pipe
+        // (otherwise Python block-buffers and the UI stalls at 0:00 / no speed).
+        .env("PYTHONUNBUFFERED", "1")
         .args(args)
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -275,7 +309,10 @@ async fn download(
             }
             CommandEvent::Stderr(bytes) => {
                 let line = String::from_utf8_lossy(&bytes).trim_end().to_string();
-                if !line.is_empty() && !line.contains("No supported JavaScript runtime") {
+                // Live (hlsnative) prints progress to stderr, so parse [PROG] here too.
+                if line.starts_with("[PROG]") {
+                    emit_progress(&app, &id, &line);
+                } else if !line.is_empty() && !line.contains("No supported JavaScript runtime") {
                     err_buf.push(line);
                     if err_buf.len() > 6 {
                         err_buf.remove(0);
@@ -374,6 +411,9 @@ fn emit_progress(app: &AppHandle, id: &str, line: &str) {
         .trim()
         .parse::<f64>()
         .unwrap_or(0.0);
+    let parse_i = |s: &str| s.trim().parse::<i64>().unwrap_or(0);
+    let frag_index = f.get(6).map(|s| parse_i(s)).unwrap_or(0);
+    let frag_count = f.get(7).map(|s| parse_i(s)).unwrap_or(0);
     let _ = app.emit(
         "progress",
         Progress {
@@ -383,6 +423,8 @@ fn emit_progress(app: &AppHandle, id: &str, line: &str) {
             total,
             speed,
             eta,
+            frag_index,
+            frag_count,
         },
     );
 }
