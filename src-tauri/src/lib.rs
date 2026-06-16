@@ -49,19 +49,32 @@ struct ErrorEvent {
     message: String,
 }
 
-fn yt_dlp_path() -> Result<String, String> {
-    Ok(exe_dir_path()?
-        .join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX))
-        .to_string_lossy()
-        .to_string())
+// yt-dlp and ffmpeg are embedded in the app binary and extracted to the local
+// app-data dir on first run, so the whole app ships as a single self-contained
+// .exe (no sidecar files needed for the portable build).
+const YT_DLP_BYTES: &[u8] = include_bytes!("../binaries/yt-dlp-x86_64-pc-windows-msvc.exe");
+const FFMPEG_BYTES: &[u8] = include_bytes!("../binaries/ffmpeg-x86_64-pc-windows-msvc.exe");
+
+/// Extracts yt-dlp.exe + ffmpeg.exe into the app-data `bin` dir (once per app
+/// version) and returns that dir.
+fn ensure_bins(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("bin");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let marker = dir.join(concat!("ready-", env!("CARGO_PKG_VERSION")));
+    if !marker.exists() {
+        std::fs::write(dir.join("yt-dlp.exe"), YT_DLP_BYTES).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("ffmpeg.exe"), FFMPEG_BYTES).map_err(|e| e.to_string())?;
+        let _ = std::fs::write(&marker, b"");
+    }
+    Ok(dir)
 }
 
-fn exe_dir_path() -> Result<std::path::PathBuf, String> {
-    Ok(std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .parent()
-        .ok_or("cannot resolve executable directory")?
-        .to_path_buf())
+fn yt_dlp_in(dir: &std::path::Path) -> String {
+    dir.join("yt-dlp.exe").to_string_lossy().into_owned()
 }
 
 fn format_size(bytes: u64) -> String {
@@ -136,13 +149,14 @@ fn cancel_download(app: AppHandle, id: String) -> Result<(), String> {
 /// Windows ANSI codepage (mangles non-ASCII), so it writes to a UTF-8 temp file.
 #[tauri::command]
 async fn fetch_info(app: AppHandle, id: String, url: String) -> Result<VideoInfo, String> {
+    let yt = yt_dlp_in(&ensure_bins(&app)?);
     let info_file = std::env::temp_dir().join(format!("ytdl-info-{id}.txt"));
     let _ = std::fs::remove_file(&info_file);
     let info_path = info_file.to_string_lossy().to_string();
 
     let output = app
         .shell()
-        .command(yt_dlp_path()?)
+        .command(yt)
         .args([
             "--no-playlist",
             "--no-warnings",
@@ -202,7 +216,8 @@ async fn download(
     live: bool,
     from_start: bool,
 ) -> Result<(), String> {
-    let ffmpeg_location = exe_dir_path()?.to_string_lossy().to_string();
+    let bin = ensure_bins(&app)?;
+    let ffmpeg_location = bin.to_string_lossy().to_string();
     let out_template = format!("{}{}%(title)s.%(ext)s", out_dir, std::path::MAIN_SEPARATOR);
 
     let path_file = std::env::temp_dir().join(format!("ytdl-path-{id}.txt"));
@@ -285,7 +300,7 @@ async fn download(
 
     let (mut rx, child) = app
         .shell()
-        .command(yt_dlp_path()?)
+        .command(yt_dlp_in(&bin))
         // Unbuffered output so progress lines flush immediately through the pipe
         // (otherwise Python block-buffers and the UI stalls at 0:00 / no speed).
         .env("PYTHONUNBUFFERED", "1")
@@ -444,6 +459,14 @@ pub fn run() {
     }
 
     builder
+        .setup(|app| {
+            // Extract the embedded yt-dlp/ffmpeg at startup, in the background.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let _ = ensure_bins(&handle);
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             download,
             fetch_info,

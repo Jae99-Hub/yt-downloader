@@ -59,22 +59,14 @@ jobs:
           releaseDraft: false
           prerelease: false
 
-      # Portable build: the app exe + bundled binaries in one folder, no install.
-      - name: Build portable zip
+      # Portable: a SINGLE self-contained .exe (yt-dlp/ffmpeg are embedded and
+      # extracted to app-data on first run — no extra files needed).
+      - name: Prepare portable exe
         shell: pwsh
-        run: |
-          $rel = "src-tauri/target/release"
-          $dest = "YT-Downloader-portable"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          $exe = Get-ChildItem -Path $rel -Filter *.exe | Where-Object { $_.Name -notmatch 'yt-dlp|ffmpeg|build-script' } | Select-Object -First 1
-          Copy-Item $exe.FullName "$dest/YT Downloader.exe"
-          Copy-Item "src-tauri/binaries/yt-dlp-x86_64-pc-windows-msvc.exe" "$dest/yt-dlp.exe"
-          Copy-Item "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe" "$dest/ffmpeg.exe"
-          "설치 없이 'YT Downloader.exe' 를 더블클릭하면 실행됩니다.`r`n(Windows 10/11에 기본 포함된 WebView2 런타임이 필요합니다.)" | Out-File "$dest/사용법.txt" -Encoding utf8
-          Compress-Archive -Path "$dest/*" -DestinationPath "YT-Downloader-portable.zip" -Force
+        run: Copy-Item "src-tauri/target/release/yt-downloader.exe" "YT-Downloader-portable.exe"
 
-      - name: Upload portable zip to release
+      - name: Upload portable exe to release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload ${{ github.ref_name }} YT-Downloader-portable.zip --clobber
+        run: gh release upload ${{ github.ref_name }} YT-Downloader-portable.exe --clobber
