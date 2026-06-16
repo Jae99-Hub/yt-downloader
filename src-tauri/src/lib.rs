@@ -1,0 +1,414 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_shell::{
+    process::{CommandChild, CommandEvent},
+    ShellExt,
+};
+
+/// Tracks running yt-dlp children so downloads (especially live recordings) can
+/// be stopped, and remembers which ones the user cancelled on purpose.
+#[derive(Default)]
+struct Registry {
+    children: Mutex<HashMap<String, CommandChild>>,
+    cancelled: Mutex<HashSet<String>>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct VideoInfo {
+    title: String,
+    thumbnail: String,
+    duration: String,
+    live_status: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct Progress {
+    id: String,
+    percent: f64,
+    downloaded: String,
+    total: String,
+    speed: String,
+    eta: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct DoneEvent {
+    id: String,
+    file: Option<String>,
+    size: Option<String>,
+    stopped: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ErrorEvent {
+    id: String,
+    message: String,
+}
+
+fn yt_dlp_path() -> Result<String, String> {
+    Ok(exe_dir_path()?
+        .join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX))
+        .to_string_lossy()
+        .to_string())
+}
+
+fn exe_dir_path() -> Result<std::path::PathBuf, String> {
+    Ok(std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .parent()
+        .ok_or("cannot resolve executable directory")?
+        .to_path_buf())
+}
+
+fn format_size(bytes: u64) -> String {
+    let b = bytes as f64;
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.0} KB", b / KB)
+    }
+}
+
+#[tauri::command]
+fn default_download_dir(app: AppHandle) -> Result<String, String> {
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Stops a running download/recording. The kept file (for live, a playable .ts)
+/// is reported as a stopped completion rather than an error.
+#[tauri::command]
+fn cancel_download(app: AppHandle, id: String) -> Result<(), String> {
+    let reg = app.state::<Registry>();
+    reg.cancelled.lock().unwrap().insert(id.clone());
+    let child = reg.children.lock().unwrap().remove(&id);
+    if let Some(child) = child {
+        child.kill().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Fetches title/thumbnail/duration + live status. yt-dlp's stdout uses the
+/// Windows ANSI codepage (mangles non-ASCII), so it writes to a UTF-8 temp file.
+#[tauri::command]
+async fn fetch_info(app: AppHandle, id: String, url: String) -> Result<VideoInfo, String> {
+    let info_file = std::env::temp_dir().join(format!("ytdl-info-{id}.txt"));
+    let _ = std::fs::remove_file(&info_file);
+    let info_path = info_file.to_string_lossy().to_string();
+
+    let output = app
+        .shell()
+        .command(yt_dlp_path()?)
+        .args([
+            "--no-playlist",
+            "--no-warnings",
+            "--simulate",
+            "--print-to-file",
+            "%(title)s\t%(thumbnail)s\t%(duration_string)s\t%(live_status)s",
+            info_path.as_str(),
+            url.as_str(),
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let content = std::fs::read_to_string(&info_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&info_file);
+
+    let line = content.lines().next().unwrap_or("").to_string();
+    if line.trim().is_empty() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let msg = err
+            .lines()
+            .rev()
+            .find(|l| l.contains("ERROR"))
+            .unwrap_or("영상 정보를 가져오지 못했습니다")
+            .to_string();
+        return Err(msg);
+    }
+
+    let mut parts = line.splitn(4, '\t');
+    Ok(VideoInfo {
+        title: parts.next().unwrap_or("").to_string(),
+        thumbnail: parts.next().unwrap_or("").to_string(),
+        duration: parts.next().unwrap_or("").to_string(),
+        live_status: parts.next().unwrap_or("").to_string(),
+    })
+}
+
+/// Downloads (or records, for live) a single URL, emitting progress/done/error
+/// events tagged with `id`. Live streams are written directly to a playable
+/// MPEG-TS file so stopping mid-recording still yields a usable video.
+#[tauri::command]
+async fn download(
+    app: AppHandle,
+    id: String,
+    url: String,
+    format: String,
+    out_dir: String,
+    live: bool,
+    from_start: bool,
+) -> Result<(), String> {
+    let ffmpeg_location = exe_dir_path()?.to_string_lossy().to_string();
+    let out_template = format!("{}{}%(title)s.%(ext)s", out_dir, std::path::MAIN_SEPARATOR);
+
+    let path_file = std::env::temp_dir().join(format!("ytdl-path-{id}.txt"));
+    let _ = std::fs::remove_file(&path_file);
+    let path_file_str = path_file.to_string_lossy().to_string();
+
+    let mut args: Vec<String> = vec![
+        "--ffmpeg-location".into(),
+        ffmpeg_location,
+        "--no-playlist".into(),
+        "--newline".into(),
+        "--no-mtime".into(),
+        "-o".into(),
+        out_template,
+        "--print-to-file".into(),
+        "after_move:filepath".into(),
+        path_file_str,
+        "--progress-template".into(),
+        "[PROG]\t%(progress._percent_str)s\t%(progress._downloaded_bytes_str)s\t%(progress._total_bytes_str)s\t%(progress._total_bytes_estimate_str)s\t%(progress._speed_str)s\t%(progress._eta_str)s".into(),
+    ];
+
+    if live {
+        // Record straight into a playable, interruption-safe MPEG-TS file.
+        args.push("--hls-use-mpegts".into());
+        args.push("--no-part".into());
+        if from_start {
+            args.push("--live-from-start".into());
+        }
+        match format.as_str() {
+            "mp3" => args.extend([
+                "-x".into(),
+                "--audio-format".into(),
+                "mp3".into(),
+            ]),
+            "1080" => args.extend(["-f".into(), "b[height<=1080]/b".into()]),
+            "720" => args.extend(["-f".into(), "b[height<=720]/b".into()]),
+            _ => args.extend(["-f".into(), "b/best".into()]),
+        }
+    } else {
+        match format.as_str() {
+            "mp3" => args.extend([
+                "-x".into(),
+                "--audio-format".into(),
+                "mp3".into(),
+                "--audio-quality".into(),
+                "0".into(),
+            ]),
+            "1080" => args.extend([
+                "-f".into(),
+                "bv*[height<=1080]+ba/b[height<=1080]".into(),
+                "--merge-output-format".into(),
+                "mp4".into(),
+            ]),
+            "720" => args.extend([
+                "-f".into(),
+                "bv*[height<=720]+ba/b[height<=720]".into(),
+                "--merge-output-format".into(),
+                "mp4".into(),
+            ]),
+            _ => args.extend([
+                "-f".into(),
+                "bv*+ba/b".into(),
+                "--merge-output-format".into(),
+                "mp4".into(),
+            ]),
+        }
+    }
+
+    args.push(url);
+
+    let (mut rx, child) = app
+        .shell()
+        .command(yt_dlp_path()?)
+        .args(args)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    app.state::<Registry>()
+        .children
+        .lock()
+        .unwrap()
+        .insert(id.clone(), child);
+
+    let mut err_buf: Vec<String> = Vec::new();
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            CommandEvent::Stdout(bytes) => {
+                let line = String::from_utf8_lossy(&bytes);
+                emit_progress(&app, &id, line.trim_end());
+            }
+            CommandEvent::Stderr(bytes) => {
+                let line = String::from_utf8_lossy(&bytes).trim_end().to_string();
+                if !line.is_empty() && !line.contains("No supported JavaScript runtime") {
+                    err_buf.push(line);
+                    if err_buf.len() > 6 {
+                        err_buf.remove(0);
+                    }
+                }
+            }
+            CommandEvent::Error(err) => {
+                let _ = app.emit(
+                    "error",
+                    ErrorEvent {
+                        id: id.clone(),
+                        message: err,
+                    },
+                );
+            }
+            CommandEvent::Terminated(payload) => {
+                let reg = app.state::<Registry>();
+                reg.children.lock().unwrap().remove(&id);
+                let was_cancelled = reg.cancelled.lock().unwrap().remove(&id);
+
+                let final_path = std::fs::read_to_string(&path_file).ok().and_then(|s| {
+                    s.lines()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .last()
+                        .map(|l| l.to_string())
+                });
+                let _ = std::fs::remove_file(&path_file);
+                let size = final_path
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| format_size(m.len()));
+
+                if was_cancelled {
+                    let _ = app.emit(
+                        "done",
+                        DoneEvent {
+                            id: id.clone(),
+                            file: final_path,
+                            size,
+                            stopped: true,
+                        },
+                    );
+                } else if payload.code == Some(0) {
+                    let _ = app.emit(
+                        "done",
+                        DoneEvent {
+                            id: id.clone(),
+                            file: final_path,
+                            size,
+                            stopped: false,
+                        },
+                    );
+                } else {
+                    let message = err_buf
+                        .iter()
+                        .rev()
+                        .find(|l| l.contains("ERROR"))
+                        .cloned()
+                        .or_else(|| err_buf.last().cloned())
+                        .unwrap_or_else(|| format!("yt-dlp 종료 코드 {:?}", payload.code));
+                    let _ = app.emit(
+                        "error",
+                        ErrorEvent {
+                            id: id.clone(),
+                            message,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn emit_progress(app: &AppHandle, id: &str, line: &str) {
+    let Some(rest) = line.strip_prefix("[PROG]\t") else {
+        return;
+    };
+    let f: Vec<&str> = rest.split('\t').collect();
+    let percent_str = f.first().copied().unwrap_or("").trim();
+    let downloaded = f.get(1).copied().unwrap_or("").trim().to_string();
+    let total_str = f.get(2).copied().unwrap_or("").trim();
+    let estimate_str = f.get(3).copied().unwrap_or("").trim();
+    let speed = f.get(4).copied().unwrap_or("").trim().to_string();
+    let eta = f.get(5).copied().unwrap_or("").trim().to_string();
+    let total = if !total_str.is_empty() && total_str != "N/A" {
+        total_str.to_string()
+    } else {
+        estimate_str.to_string()
+    };
+    let percent = percent_str
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0);
+    let _ = app.emit(
+        "progress",
+        Progress {
+            id: id.to_string(),
+            percent,
+            downloaded,
+            total,
+            speed,
+            eta,
+        },
+    );
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .manage(Registry::default());
+
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+
+    builder
+        .invoke_handler(tauri::generate_handler![
+            download,
+            fetch_info,
+            cancel_download,
+            open_folder,
+            default_download_dir
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
