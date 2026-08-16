@@ -14,6 +14,10 @@ type Strings = {
   subtitle: string;
   browse: string;
   addDownload: string;
+  addDownloadN: (n: number) => string;
+  urlPlaceholder: string;
+  queuedLabel: string;
+  queuedCount: (n: number) => string;
   loadingTitle: string;
   preparing: string;
   eta: (e: string) => string;
@@ -73,9 +77,14 @@ type Strings = {
 const STRINGS: Record<Lang, Strings> = {
   ko: {
     title: "YouTube 다운로더",
-    subtitle: "링크를 붙여넣고 동영상으로 저장하세요",
+    subtitle: "링크를 붙여넣고 동영상으로 저장하세요 · 여러 개도 한번에",
     browse: "찾아보기",
     addDownload: "다운로드 추가",
+    addDownloadN: (n) => `${n}개 다운로드`,
+    urlPlaceholder:
+      "https://www.youtube.com/watch?v=...\n여러 링크는 줄바꿈이나 공백으로 구분해 붙여넣으세요",
+    queuedLabel: "순서 대기 중…",
+    queuedCount: (n) => `대기 ${n}개`,
     loadingTitle: "제목 불러오는 중…",
     preparing: "다운로드 준비 중…",
     eta: (e) => `남은 ${e}`,
@@ -133,9 +142,14 @@ const STRINGS: Record<Lang, Strings> = {
   },
   en: {
     title: "YouTube Downloader",
-    subtitle: "Paste a link and save it as a video",
+    subtitle: "Paste links and save them as videos · multiple at once",
     browse: "Browse",
     addDownload: "Add download",
+    addDownloadN: (n) => `Download ${n} videos`,
+    urlPlaceholder:
+      "https://www.youtube.com/watch?v=...\nPaste multiple links separated by new lines or spaces",
+    queuedLabel: "Waiting in queue…",
+    queuedCount: (n) => `${n} queued`,
     loadingTitle: "Loading title…",
     preparing: "Preparing…",
     eta: (e) => `ETA ${e}`,
@@ -238,7 +252,10 @@ function friendlyError(raw: string, t: Strings): string {
   return raw;
 }
 
-type ItemStatus = "downloading" | "done" | "error";
+type ItemStatus = "queued" | "downloading" | "done" | "error";
+
+// How many downloads run at the same time; the rest wait in the queue.
+const MAX_CONCURRENT = 3;
 
 type DownloadItem = {
   id: string;
@@ -264,7 +281,17 @@ type DownloadItem = {
   fragIndex?: number;
   fragCount0?: number;
   outDir: string;
+  // Set once fetch_info resolves (or fails) — queued items wait for this so
+  // live streams can be routed to the recording modal instead of auto-started.
+  infoReady?: boolean;
+  pendingLive?: boolean;
+  // Automatic retries already spent on transient errors (YouTube 403s).
+  autoRetries?: number;
 };
+
+// YouTube intermittently rejects download URLs with 403; a fresh yt-dlp run
+// re-extracts them, so retry silently before surfacing the error.
+const MAX_AUTO_RETRIES = 2;
 
 type LiveModal = {
   id: string;
@@ -294,6 +321,16 @@ type ProgressEvt = {
 };
 type DoneEvt = { id: string; file?: string; size?: string; stopped: boolean };
 type ErrorEvt = { id: string; message: string };
+
+// Splits pasted text into individual URLs (newline/space/comma separated),
+// keeping only things that look like links and dropping duplicates.
+function parseUrls(text: string): string[] {
+  const tokens = text
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => /^https?:\/\//i.test(s) || /^(www\.)?youtu/i.test(s));
+  return Array.from(new Set(tokens));
+}
 
 function extractVideoId(url: string): string | null {
   const patterns = [
@@ -338,7 +375,13 @@ function App() {
     () => localStorage.getItem("outDir") || ""
   );
   const [items, setItems] = useState<DownloadItem[]>([]);
-  const [liveModal, setLiveModal] = useState<LiveModal | null>(null);
+  // Live links wait here for the user's record-mode choice; shown one at a time.
+  const [liveQueue, setLiveQueue] = useState<LiveModal[]>([]);
+  const liveModal = liveQueue[0] ?? null;
+  // Guards against the scheduler double-starting an item across re-renders.
+  const startedRef = useRef<Set<string>>(new Set());
+  // Live view of items for event listeners registered once on mount.
+  const itemsRef = useRef<DownloadItem[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [firstRun, setFirstRun] = useState(false);
   const [appVersion, setAppVersion] = useState("");
@@ -436,6 +479,10 @@ function App() {
   }
 
   useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+
+  useEffect(() => {
     const unlistens: Array<() => void> = [];
 
     listen<ProgressEvt>("progress", (e) => {
@@ -471,7 +518,32 @@ function App() {
     }).then((u) => unlistens.push(u));
 
     listen<ErrorEvt>("error", (e) => {
-      patchItem(e.payload.id, { status: "error", error: e.payload.message });
+      const { id, message } = e.payload;
+      const item = itemsRef.current.find((it) => it.id === id);
+      const spent = item?.autoRetries ?? 0;
+      // Transient YouTube 403: retry with a fresh yt-dlp run (re-extracts URLs)
+      // instead of surfacing the error. Live recordings are excluded — retrying
+      // those would silently restart the recording.
+      if (
+        item &&
+        message.includes("403") &&
+        item.liveStatus !== "is_live" &&
+        spent < MAX_AUTO_RETRIES
+      ) {
+        patchItem(id, {
+          autoRetries: spent + 1,
+          status: "downloading",
+          percent: 0,
+          downloaded: "",
+          total: "",
+          speed: "",
+          eta: "",
+        });
+        const retryItem = { ...item };
+        setTimeout(() => runDownload(retryItem, false, false), 1500);
+        return;
+      }
+      patchItem(id, { status: "error", error: message });
     }).then((u) => unlistens.push(u));
 
     return () => unlistens.forEach((u) => u());
@@ -508,7 +580,8 @@ function App() {
     live: boolean,
     fromStart: boolean
   ) {
-    patchItem(item.id, { startedAt: Date.now(), fromStart });
+    startedRef.current.add(item.id);
+    patchItem(item.id, { status: "downloading", startedAt: Date.now(), fromStart });
     invoke("download", {
       id: item.id,
       url: item.url,
@@ -521,23 +594,59 @@ function App() {
     );
   }
 
-  async function startDownload() {
-    const trimmed = url.trim();
-    if (!trimmed || !outDir) return;
+  // Fetches title/thumbnail for a queued item, then either hands live streams
+  // to the recording modal or releases the item to the download scheduler.
+  async function fetchInfoFor(item: DownloadItem) {
+    const vid = extractVideoId(item.url);
+    try {
+      const info = await invoke<VideoInfo>("fetch_info", {
+        id: item.id,
+        url: item.url,
+      });
+      const live = info.live_status === "is_live";
+      patchItem(item.id, {
+        title: info.title,
+        duration: info.duration,
+        thumbnail: info.thumbnail || thumbFor(vid),
+        liveStatus: info.live_status,
+        liveStart: info.live_start > 0 ? info.live_start : undefined,
+        infoReady: true,
+        pendingLive: live,
+      });
+      if (live) {
+        setLiveQueue((prev) => [
+          ...prev,
+          {
+            id: item.id,
+            url: item.url,
+            format: item.format,
+            outDir: item.outDir,
+            title: info.title,
+            isNew: true,
+          },
+        ]);
+      }
+    } catch {
+      // Info lookup failed — let the scheduler try the download anyway.
+      patchItem(item.id, { infoReady: true });
+    }
+  }
 
-    const id = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-    const vid = extractVideoId(trimmed);
+  function startDownload() {
+    const urls = parseUrls(url);
+    if (urls.length === 0 || !outDir) return;
+
     const chosenFormat = format;
     const chosenDir = outDir;
-    const item: DownloadItem = {
-      id,
-      url: trimmed,
+    const newItems: DownloadItem[] = urls.map((u) => ({
+      id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`,
+      url: u,
       format: chosenFormat,
       title: "",
-      thumbnail: thumbFor(vid),
+      thumbnail: thumbFor(extractVideoId(u)),
       duration: "",
       liveStatus: "",
-      status: "downloading",
+      status: "queued",
       stopped: false,
       percent: 0,
       downloaded: "",
@@ -545,47 +654,32 @@ function App() {
       speed: "",
       eta: "",
       outDir: chosenDir,
-    };
-    setItems((prev) => [item, ...prev]);
+    }));
+    setItems((prev) => [...newItems, ...prev]);
     setUrl("");
-
-    let live = false;
-    let infoTitle = "";
-    try {
-      const info = await invoke<VideoInfo>("fetch_info", { id, url: trimmed });
-      live = info.live_status === "is_live";
-      infoTitle = info.title;
-      patchItem(id, {
-        title: info.title,
-        duration: info.duration,
-        thumbnail: info.thumbnail || thumbFor(vid),
-        liveStatus: info.live_status,
-        liveStart: info.live_start > 0 ? info.live_start : undefined,
-      });
-    } catch {
-      /* keep going even if info lookup fails */
-    }
-
-    if (live) {
-      // Ask how to record instead of starting immediately.
-      setLiveModal({
-        id,
-        url: trimmed,
-        format: chosenFormat,
-        outDir: chosenDir,
-        title: infoTitle,
-        isNew: true,
-      });
-      return;
-    }
-
-    runDownload({ id, url: trimmed, format: chosenFormat, outDir: chosenDir }, false, false);
+    newItems.forEach((item) => void fetchInfoFor(item));
   }
+
+  // Scheduler: whenever a slot frees up, start the next queued item whose info
+  // fetch has finished (live ones wait for the modal choice instead).
+  useEffect(() => {
+    const active = items.filter((it) => it.status === "downloading").length;
+    const slots = MAX_CONCURRENT - active;
+    if (slots <= 0) return;
+    const ready = items.filter(
+      (it) =>
+        it.status === "queued" &&
+        it.infoReady &&
+        !it.pendingLive &&
+        !startedRef.current.has(it.id)
+    );
+    ready.slice(0, slots).forEach((it) => runDownload(it, false, false));
+  }, [items]);
 
   function confirmLive(fromStart: boolean) {
     const m = liveModal;
     if (!m) return;
-    setLiveModal(null);
+    setLiveQueue((prev) => prev.slice(1));
     patchItem(m.id, {
       status: "downloading",
       stopped: false,
@@ -597,6 +691,7 @@ function App() {
       file: undefined,
       size: undefined,
       error: undefined,
+      pendingLive: false,
     });
     runDownload(
       { id: m.id, url: m.url, format: m.format, outDir: m.outDir },
@@ -606,20 +701,25 @@ function App() {
   }
 
   function cancelLiveModal() {
-    if (liveModal?.isNew) removeItem(liveModal.id);
-    setLiveModal(null);
+    const m = liveModal;
+    if (!m) return;
+    setLiveQueue((prev) => prev.slice(1));
+    if (m.isNew) setItems((prev) => prev.filter((it) => it.id !== m.id));
   }
 
   function retryItem(item: DownloadItem) {
     if (item.liveStatus === "is_live") {
-      setLiveModal({
-        id: item.id,
-        url: item.url,
-        format: item.format,
-        outDir: item.outDir,
-        title: item.title,
-        isNew: false,
-      });
+      setLiveQueue((prev) => [
+        ...prev,
+        {
+          id: item.id,
+          url: item.url,
+          format: item.format,
+          outDir: item.outDir,
+          title: item.title,
+          isNew: false,
+        },
+      ]);
       return;
     }
     patchItem(item.id, {
@@ -633,6 +733,7 @@ function App() {
       file: undefined,
       size: undefined,
       error: undefined,
+      autoRetries: 0,
     });
     runDownload(item, false, false);
   }
@@ -647,14 +748,21 @@ function App() {
 
   function removeItem(id: string) {
     setItems((prev) => prev.filter((it) => it.id !== id));
+    setLiveQueue((prev) => prev.filter((m) => m.id !== id));
   }
 
   function clearFinished() {
-    setItems((prev) => prev.filter((it) => it.status === "downloading"));
+    setItems((prev) =>
+      prev.filter(
+        (it) => it.status === "downloading" || it.status === "queued"
+      )
+    );
   }
 
   const activeCount = items.filter((it) => it.status === "downloading").length;
-  const canStart = url.trim().length > 0 && outDir.length > 0;
+  const queuedCount = items.filter((it) => it.status === "queued").length;
+  const pendingUrls = parseUrls(url);
+  const canStart = pendingUrls.length > 0 && outDir.length > 0;
 
   return (
     <main className="app">
@@ -689,14 +797,18 @@ function App() {
       </header>
 
       <div className="controls">
-        <input
-          type="text"
+        <textarea
           className="url-input"
-          placeholder="https://www.youtube.com/watch?v=..."
+          placeholder={t.urlPlaceholder}
           value={url}
+          rows={Math.min(5, Math.max(1, url.split("\n").length))}
           onChange={(e) => setUrl(e.currentTarget.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && canStart) startDownload();
+            // Enter starts the download; Shift+Enter adds a new line.
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              if (canStart) startDownload();
+            }
           }}
           spellCheck={false}
         />
@@ -720,7 +832,9 @@ function App() {
           onClick={startDownload}
           disabled={!canStart}
         >
-          {t.addDownload}
+          {pendingUrls.length > 1
+            ? t.addDownloadN(pendingUrls.length)
+            : t.addDownload}
         </button>
       </div>
 
@@ -771,6 +885,10 @@ function App() {
                     {item.title || t.loadingTitle}
                     <span className="badge">{formatBadge(item.format, t)}</span>
                   </div>
+
+                  {item.status === "queued" && (
+                    <div className="dl-meta">⏳ {t.queuedLabel}</div>
+                  )}
 
                   {item.status === "downloading" && (
                     <>
@@ -868,9 +986,12 @@ function App() {
       <footer className="footer">
         <span>
           {activeCount > 0 ? t.downloading(activeCount) : t.idle}
+          {queuedCount > 0 && ` · ${t.queuedCount(queuedCount)}`}
           {items.length > 0 && ` · ${t.total(items.length)}`}
         </span>
-        {items.some((it) => it.status !== "downloading") && (
+        {items.some(
+          (it) => it.status === "done" || it.status === "error"
+        ) && (
           <button className="link-btn" onClick={clearFinished}>
             {t.clearFinished}
           </button>

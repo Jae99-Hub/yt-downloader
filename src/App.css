@@ -257,7 +257,8 @@ h1 {
   flex: 0 0 auto;
 }
 
-input[type="text"] {
+input[type="text"],
+textarea.url-input {
   width: 100%;
   padding: 11px 13px;
   border-radius: 10px;
@@ -268,7 +269,15 @@ input[type="text"] {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
-input[type="text"]:focus {
+textarea.url-input {
+  font-family: inherit;
+  line-height: 1.45;
+  resize: none;
+  overflow-y: auto;
+}
+
+input[type="text"]:focus,
+textarea.url-input:focus {
   outline: none;
   border-color: #5b8cff;
   box-shadow: 0 0 0 3px rgba(91, 140, 255, 0.18);

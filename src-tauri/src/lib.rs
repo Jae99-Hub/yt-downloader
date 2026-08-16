@@ -64,7 +64,14 @@ fn ensure_bins(app: &AppHandle) -> Result<std::path::PathBuf, String> {
         .map_err(|e| e.to_string())?
         .join("bin");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let marker = dir.join(concat!("ready-", env!("CARGO_PKG_VERSION")));
+    // Marker includes the embedded binary sizes so swapping in a new yt-dlp or
+    // ffmpeg re-extracts even without an app version bump (e.g. during dev).
+    let marker = dir.join(format!(
+        "ready-{}-{}-{}",
+        env!("CARGO_PKG_VERSION"),
+        YT_DLP_BYTES.len(),
+        FFMPEG_BYTES.len()
+    ));
     if !marker.exists() {
         std::fs::write(dir.join("yt-dlp.exe"), YT_DLP_BYTES).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("ffmpeg.exe"), FFMPEG_BYTES).map_err(|e| e.to_string())?;
