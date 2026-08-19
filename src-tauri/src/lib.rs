@@ -54,6 +54,10 @@ struct ErrorEvent {
 // .exe (no sidecar files needed for the portable build).
 const YT_DLP_BYTES: &[u8] = include_bytes!("../binaries/yt-dlp-x86_64-pc-windows-msvc.exe");
 const FFMPEG_BYTES: &[u8] = include_bytes!("../binaries/ffmpeg-x86_64-pc-windows-msvc.exe");
+// QuickJS: YouTube extraction now requires a JavaScript runtime to solve the
+// player's "n" challenge. Without one, yt-dlp falls back to the android_vr
+// client, whose formats need a PO token and return HTTP 403. qjs is ~2MB.
+const QJS_BYTES: &[u8] = include_bytes!("../binaries/qjs-x86_64-pc-windows-msvc.exe");
 
 /// Extracts yt-dlp.exe + ffmpeg.exe into the app-data `bin` dir (once per app
 /// version) and returns that dir.
@@ -67,17 +71,36 @@ fn ensure_bins(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     // Marker includes the embedded binary sizes so swapping in a new yt-dlp or
     // ffmpeg re-extracts even without an app version bump (e.g. during dev).
     let marker = dir.join(format!(
-        "ready-{}-{}-{}",
+        "ready-{}-{}-{}-{}",
         env!("CARGO_PKG_VERSION"),
         YT_DLP_BYTES.len(),
-        FFMPEG_BYTES.len()
+        FFMPEG_BYTES.len(),
+        QJS_BYTES.len()
     ));
     if !marker.exists() {
         std::fs::write(dir.join("yt-dlp.exe"), YT_DLP_BYTES).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("ffmpeg.exe"), FFMPEG_BYTES).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("qjs.exe"), QJS_BYTES).map_err(|e| e.to_string())?;
         let _ = std::fs::write(&marker, b"");
     }
     Ok(dir)
+}
+
+/// Args that let yt-dlp reach real https formats. The JS runtime solves the
+/// player challenge, and `web_embedded` is tried before the default clients
+/// because the defaults resolve to android_vr / SABR-only formats that 403.
+/// Live keeps the default client order, whose combined HLS formats are what
+/// the recording path relies on.
+fn extraction_args(bin: &std::path::Path, live: bool) -> Vec<String> {
+    let mut args = vec![
+        "--js-runtimes".into(),
+        format!("quickjs:{}", bin.join("qjs.exe").to_string_lossy()),
+    ];
+    if !live {
+        args.push("--extractor-args".into());
+        args.push("youtube:player_client=web_embedded,default".into());
+    }
+    args
 }
 
 fn yt_dlp_in(dir: &std::path::Path) -> String {
@@ -246,6 +269,8 @@ async fn download(
         "[PROG]\t%(progress._percent_str)s\t%(progress._downloaded_bytes_str)s\t%(progress._total_bytes_str)s\t%(progress._total_bytes_estimate_str)s\t%(progress._speed_str)s\t%(progress._eta_str)s\t%(progress.fragment_index)s\t%(progress.fragment_count)s".into(),
     ];
 
+    args.extend(extraction_args(&bin, live));
+
     if live {
         // Record as a SINGLE combined stream written straight to an MPEG-TS file.
         // YouTube live offers combined HLS formats (e.g. itag 96) that ffmpeg writes
@@ -334,7 +359,7 @@ async fn download(
                 // Live (hlsnative) prints progress to stderr, so parse [PROG] here too.
                 if line.starts_with("[PROG]") {
                     emit_progress(&app, &id, &line);
-                } else if !line.is_empty() && !line.contains("No supported JavaScript runtime") {
+                } else if !line.is_empty() {
                     err_buf.push(line);
                     if err_buf.len() > 6 {
                         err_buf.remove(0);

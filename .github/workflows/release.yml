@@ -28,8 +28,9 @@ jobs:
           workspaces: "./src-tauri -> target"
 
       # The bundled yt-dlp/ffmpeg are too large to commit (ffmpeg > 100MB),
-      # so download them into src-tauri/binaries before building.
-      - name: Download bundled binaries (yt-dlp + ffmpeg)
+      # so download them into src-tauri/binaries before building. qjs is the
+      # JavaScript runtime yt-dlp needs to solve YouTube's player challenge.
+      - name: Download bundled binaries (yt-dlp + ffmpeg + qjs)
         shell: pwsh
         run: |
           $dir = "src-tauri/binaries"
@@ -42,6 +43,7 @@ jobs:
           Expand-Archive -Path "$tmp/ffmpeg.zip" -DestinationPath $tmp -Force
           $ff = Get-ChildItem -Path $tmp -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
           Copy-Item $ff.FullName "$dir/ffmpeg-x86_64-pc-windows-msvc.exe" -Force
+          Invoke-WebRequest -Uri "https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-windows-x86_64.exe" -OutFile "$dir/qjs-x86_64-pc-windows-msvc.exe"
 
       - name: Install frontend dependencies
         run: npm install
