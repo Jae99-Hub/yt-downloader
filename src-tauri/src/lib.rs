@@ -188,6 +188,8 @@ async fn fetch_info(app: AppHandle, id: String, url: String) -> Result<VideoInfo
         .shell()
         .command(yt)
         .args([
+            "--encoding",
+            "utf-8",
             "--no-playlist",
             "--no-warnings",
             "--simulate",
@@ -257,6 +259,10 @@ async fn download(
     let mut args: Vec<String> = vec![
         "--ffmpeg-location".into(),
         ffmpeg_location,
+        // Without this, Windows OS error strings arrive in the ANSI codepage
+        // (cp949 here) and the UTF-8 read turns every Korean message to mojibake.
+        "--encoding".into(),
+        "utf-8".into(),
         "--no-playlist".into(),
         "--newline".into(),
         "--no-mtime".into(),

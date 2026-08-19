@@ -322,14 +322,29 @@ type ProgressEvt = {
 type DoneEvt = { id: string; file?: string; size?: string; stopped: boolean };
 type ErrorEvt = { id: string; message: string };
 
+// Identifies a video across its URL forms, so youtu.be/ID, /live/ID and
+// watch?v=ID all collapse to one entry. Non-YouTube links fall back to the
+// URL itself.
+function videoKey(url: string): string {
+  return extractVideoId(url) ?? url;
+}
+
 // Splits pasted text into individual URLs (newline/space/comma separated),
-// keeping only things that look like links and dropping duplicates.
-function parseUrls(text: string): string[] {
-  const tokens = text
-    .split(/[\s,]+/)
-    .map((s) => s.trim())
-    .filter((s) => /^https?:\/\//i.test(s) || /^(www\.)?youtu/i.test(s));
-  return Array.from(new Set(tokens));
+// keeping only things that look like links. Deduplicates by video rather than
+// by URL text: the same video queued twice writes to the same output file, and
+// whichever download finishes first renames the .part out from under the other.
+function parseUrls(text: string, taken: Set<string> = new Set()): string[] {
+  const seen = new Set(taken);
+  const urls: string[] = [];
+  for (const token of text.split(/[\s,]+/)) {
+    const s = token.trim();
+    if (!/^https?:\/\//i.test(s) && !/^(www\.)?youtu/i.test(s)) continue;
+    const key = videoKey(s);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    urls.push(s);
+  }
+  return urls;
 }
 
 function extractVideoId(url: string): string | null {
@@ -633,7 +648,7 @@ function App() {
   }
 
   function startDownload() {
-    const urls = parseUrls(url);
+    const urls = parseUrls(url, unfinishedKeys);
     if (urls.length === 0 || !outDir) return;
 
     const chosenFormat = format;
@@ -761,7 +776,13 @@ function App() {
 
   const activeCount = items.filter((it) => it.status === "downloading").length;
   const queuedCount = items.filter((it) => it.status === "queued").length;
-  const pendingUrls = parseUrls(url);
+  // Videos still heading for a file on disk; re-adding one would collide.
+  const unfinishedKeys = new Set(
+    items
+      .filter((it) => it.status === "queued" || it.status === "downloading")
+      .map((it) => videoKey(it.url))
+  );
+  const pendingUrls = parseUrls(url, unfinishedKeys);
   const canStart = pendingUrls.length > 0 && outDir.length > 0;
 
   return (
