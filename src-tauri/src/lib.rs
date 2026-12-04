@@ -103,6 +103,37 @@ fn extraction_args(bin: &std::path::Path, live: bool) -> Vec<String> {
     args
 }
 
+/// yt-dlp goes stale quickly: YouTube keeps changing its player, and a copy
+/// that is a few months old starts failing every download with HTTP 403. Ask
+/// yt-dlp to update itself (at most once a day) so downloads keep working
+/// without waiting for an app release.
+fn refresh_yt_dlp(dir: &std::path::Path) {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let stamp = dir.join("last-update-check");
+    let checked_today = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < DAY);
+    if checked_today {
+        return;
+    }
+
+    let mut cmd = std::process::Command::new(dir.join("yt-dlp.exe"));
+    cmd.arg("-U");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    // Only stamp on success, so a failed check (offline) retries next launch.
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let _ = std::fs::write(&stamp, b"");
+        }
+    }
+}
+
 fn yt_dlp_in(dir: &std::path::Path) -> String {
     dir.join("yt-dlp.exe").to_string_lossy().into_owned()
 }
@@ -498,10 +529,13 @@ pub fn run() {
 
     builder
         .setup(|app| {
-            // Extract the embedded yt-dlp/ffmpeg at startup, in the background.
+            // Extract the embedded binaries at startup and bring yt-dlp up to
+            // date, in the background so the window still opens immediately.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                let _ = ensure_bins(&handle);
+                if let Ok(dir) = ensure_bins(&handle) {
+                    refresh_yt_dlp(&dir);
+                }
             });
             Ok(())
         })
